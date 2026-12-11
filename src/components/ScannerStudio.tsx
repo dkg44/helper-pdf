@@ -62,6 +62,19 @@ import { Svg, Polygon, Path, Line, Circle } from 'react-native-svg';
 import { WebView } from 'react-native-webview';
 import { LiveScannerCamera } from './LiveScannerCamera';
 import { PerspectiveWarpBridge, PerspectiveWarpBridgeRef } from '../services/perspectiveService';
+import { useTheme } from '../context/ThemeContext';
+
+import appIconLight from '../assets/icon.png';
+import appIconDark from '../assets/icon_dark.png';
+import appIconMidnight from '../assets/icon_midnight.png';
+import appIconForest from '../assets/icon_forest.png';
+
+const SCAN_THEME_LOGOS = {
+  light: appIconLight,
+  dark: appIconDark,
+  midnight: appIconMidnight,
+  forest: appIconForest,
+} as const;
 
 const WebViewAny = WebView as any;
 
@@ -115,6 +128,7 @@ export const ScannerStudio: React.FC<ScannerStudioProps> = ({
   isDark,
   onOpenPdf,
 }) => {
+  const { theme: activeTheme } = useTheme();
   // Navigation stage: 'folder_view' -> full-screen editor ('border_adjust' -> 'filter_enhance' -> 'doc_detail')
   const [stage, setStage] = useState<StudioStage>('folder_view');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
@@ -537,27 +551,40 @@ export const ScannerStudio: React.FC<ScannerStudioProps> = ({
     if (!pages.length) return;
     setIsProcessing(true);
     try {
-      const warpedPages = await Promise.all(
-        pages.map(async (p) => {
-          try {
-            const corners = p.corners || DEFAULT_QUAD_CORNERS;
-            const res = await warpBridgeRef.current?.warpImage(p.originalUri || p.uri, corners, p.rotation);
-            if (res && res.uri) {
-              return {
-                ...p,
-                uri: res.uri,
-                width: res.width,
-                height: res.height,
-                rotation: 0,
-              };
-            }
-            return applyCropToPage(p);
-          } catch (err) {
-            console.warn('Perspective warp error on page, falling back:', err);
-            return applyCropToPage(p);
+      // Process sequentially to avoid WebView/WebGL memory spikes on multi-page batch scans
+      const warpedPages: ScannedPage[] = [];
+      for (const p of pages) {
+        try {
+          const corners = p.corners || DEFAULT_QUAD_CORNERS;
+          const isFullNoRotate =
+            (p.rotation || 0) === 0 &&
+            corners.tl.x <= 1 && corners.tl.y <= 1 &&
+            corners.tr.x >= 99 && corners.tr.y <= 1 &&
+            corners.br.x >= 99 && corners.br.y >= 99 &&
+            corners.bl.x <= 1 && corners.bl.y >= 99;
+
+          if (isFullNoRotate) {
+            warpedPages.push({ ...p, uri: p.originalUri || p.uri, rotation: 0 });
+            continue;
           }
-        })
-      );
+
+          const res = await warpBridgeRef.current?.warpImage(p.originalUri || p.uri, corners, p.rotation);
+          if (res && res.uri) {
+            warpedPages.push({
+              ...p,
+              uri: res.uri,
+              width: res.width,
+              height: res.height,
+              rotation: 0,
+            });
+          } else {
+            warpedPages.push(await applyCropToPage(p));
+          }
+        } catch (err) {
+          console.warn('Perspective warp error on page, falling back:', err);
+          warpedPages.push(await applyCropToPage(p));
+        }
+      }
       setPages(warpedPages);
       setStage('filter_enhance');
     } catch (e: any) {
@@ -858,9 +885,26 @@ export const ScannerStudio: React.FC<ScannerStudioProps> = ({
           {/* ── Top Header with Folder Context, Search, and 3-Vertical-Dots Menu ── */}
           <View style={[styles.mainTopHeader, { backgroundColor: cardBg, borderColor: border, paddingTop: topSafePadding + 6 }]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <View style={[styles.headerIconBox, { backgroundColor: primaryColor + '18', width: 34, height: 34, borderRadius: 10 }]}>
-                <Folder size={18} color={primaryColor} />
-              </View>
+              {selectedFolderId === null ? (
+                <View style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 10,
+                  overflow: 'hidden',
+                  borderWidth: 1,
+                  borderColor: primaryColor + '45',
+                }}>
+                  <Image
+                    source={SCAN_THEME_LOGOS[activeTheme] || appIconLight}
+                    style={{ width: 36, height: 36 }}
+                    resizeMode="cover"
+                  />
+                </View>
+              ) : (
+                <View style={[styles.headerIconBox, { backgroundColor: primaryColor + '18', width: 34, height: 34, borderRadius: 10 }]}>
+                  <Folder size={18} color={primaryColor} />
+                </View>
+              )}
               <View>
                 <Text style={{ fontSize: 15, fontWeight: '800', color: textColor }}>
                   {selectedFolderId === null ? 'All Scans' : (folders.find((f) => f.id === selectedFolderId)?.name || 'Folder')}

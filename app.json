@@ -12,6 +12,16 @@
       "bundleIdentifier": "com.helperpdf.app",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
+        "LSSupportsOpeningDocumentsInPlace": false,
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "PDF Document",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "com.adobe.pdf"
+            ]
+          }
+        ],
         "NSCameraUsageDescription": "Helper PDF: Reader & Scanner needs camera access to scan paper documents and convert them to PDF.",
         "NSPhotoLibraryUsageDescription": "Helper PDF: Reader & Scanner needs photo access to import documents and images to PDF.",
         "NSAppTransportSecurity": {
@@ -52,6 +62,48 @@
             {
               "scheme": "http",
               "mimeType": "application/pdf"
+            },
+            {
+              "scheme": "file",
+              "mimeType": "application/x-pdf"
+            },
+            {
+              "scheme": "content",
+              "mimeType": "application/x-pdf"
+            }
+          ],
+          "category": [
+            "DEFAULT",
+            "BROWSABLE"
+          ]
+        },
+        {
+          "action": "VIEW",
+          "autoVerify": false,
+          "data": [
+            {
+              "scheme": "file",
+              "host": "*",
+              "pathPattern": ".*\\\\.pdf",
+              "mimeType": "application/octet-stream"
+            },
+            {
+              "scheme": "content",
+              "host": "*",
+              "pathPattern": ".*\\\\.pdf",
+              "mimeType": "application/octet-stream"
+            },
+            {
+              "scheme": "file",
+              "host": "*",
+              "pathPattern": ".*\\\\.PDF",
+              "mimeType": "application/octet-stream"
+            },
+            {
+              "scheme": "content",
+              "host": "*",
+              "pathPattern": ".*\\\\.PDF",
+              "mimeType": "application/octet-stream"
             }
           ],
           "category": [

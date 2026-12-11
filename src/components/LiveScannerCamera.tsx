@@ -11,9 +11,12 @@ import {
   Platform,
   Animated,
   SafeAreaView,
+  Modal,
+  Linking,
 } from 'react-native';
 import { CameraView, Camera } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
+import * as ImageManipulator from 'expo-image-manipulator';
 import {
   X,
   Zap,
@@ -50,6 +53,8 @@ export const LiveScannerCamera: React.FC<LiveScannerCameraProps> = ({
   warpBridgeRef,
 }) => {
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
+  const [canAskAgain, setCanAskAgain] = useState<boolean>(true);
+  const [isCameraReady, setIsCameraReady] = useState<boolean>(false);
   const [cameraMode, setCameraMode] = useState<CameraCaptureMode>('batch');
   const [idCardStep, setIdCardStep] = useState<'front' | 'rear'>('front');
   const [idCardFrontPage, setIdCardFrontPage] = useState<ScannedPage | null>(null);
@@ -67,19 +72,24 @@ export const LiveScannerCamera: React.FC<LiveScannerCameraProps> = ({
 
   useEffect(() => {
     if (visible) {
+      setIsCameraReady(false);
       requestCameraPerms();
       setCapturedPages([]);
       setCornersLocked(false);
       setIdCardStep('front');
       setIdCardFrontPage(null);
       setProcessingStatus('');
+    } else {
+      setIsCameraReady(false);
+      setTorchOn(false);
+      setAutoClick(false);
     }
   }, [visible]);
 
   useEffect(() => {
-    if (autoClick && visible) {
+    if (autoClick && visible && isCameraReady && !isCapturing) {
       // Loop laser line animation
-      Animated.loop(
+      const loopAnim = Animated.loop(
         Animated.sequence([
           Animated.timing(scanLineAnim, {
             toValue: 1,
@@ -92,56 +102,90 @@ export const LiveScannerCamera: React.FC<LiveScannerCameraProps> = ({
             useNativeDriver: true,
           }),
         ])
-      ).start();
+      );
+      loopAnim.start();
 
-      // Trigger simulated corner detection and auto-capture after lock
-      const timer = setTimeout(() => {
+      let snapTimer: ReturnType<typeof setTimeout> | null = null;
+      const lockTimer = setTimeout(() => {
         setCornersLocked(true);
-        setTimeout(() => {
+        snapTimer = setTimeout(() => {
           handleCapturePhoto();
           setCornersLocked(false);
         }, 800);
-      }, 2200);
+      }, 2000);
 
-      return () => clearTimeout(timer);
+      return () => {
+        loopAnim.stop();
+        clearTimeout(lockTimer);
+        if (snapTimer) clearTimeout(snapTimer);
+      };
     } else {
       scanLineAnim.setValue(0);
       setCornersLocked(false);
     }
-  }, [autoClick, visible, capturedPages.length]);
+  }, [autoClick, visible, isCameraReady, capturedPages.length]);
 
   const requestCameraPerms = async () => {
     try {
-      const { status } = await Camera.requestCameraPermissionsAsync();
+      const existing = await Camera.getCameraPermissionsAsync();
+      if (existing.granted) {
+        setHasPermission(true);
+        setCanAskAgain(true);
+        return;
+      }
+      const { status, canAskAgain: askAgain } = await Camera.requestCameraPermissionsAsync();
       setHasPermission(status === 'granted');
+      setCanAskAgain(askAgain ?? true);
     } catch {
       setHasPermission(false);
     }
   };
 
+  /** Downscale oversized camera/gallery photos to max 1600px wide & bake EXIF orientation */
+  const normalizeScanImage = async (
+    uri: string,
+    origW?: number,
+    origH?: number
+  ): Promise<{ uri: string; width: number; height: number }> => {
+    try {
+      const actions: ImageManipulator.Action[] = [];
+      if (origW && origW > 1600) {
+        actions.push({ resize: { width: 1600 } });
+      }
+      const res = await ImageManipulator.manipulateAsync(uri, actions, {
+        compress: 0.86,
+        format: ImageManipulator.SaveFormat.JPEG,
+      });
+      return { uri: res.uri, width: res.width, height: res.height };
+    } catch {
+      return { uri, width: origW || 1200, height: origH || 1600 };
+    }
+  };
+
   const handleCapturePhoto = async () => {
-    if (isCapturing || !cameraRef.current) return;
+    if (isCapturing || !cameraRef.current || !isCameraReady) return;
     setIsCapturing(true);
 
     try {
       const photo = await cameraRef.current.takePictureAsync({
-        quality: 0.95,
-        skipProcessing: false,
+        quality: 0.85,
+        shutterSound: false,
       });
 
       if (photo?.uri) {
-        const earlyCrop = detectEarlyCrop(photo.width, photo.height);
-        const earlyCorners = detectEarlyCorners(photo.width, photo.height);
+        const norm = await normalizeScanImage(photo.uri, photo.width, photo.height);
+        const earlyCrop = detectEarlyCrop(norm.width, norm.height);
+        const earlyCorners = detectEarlyCorners(norm.width, norm.height);
         const newPage: ScannedPage = {
           id: `scan_${Date.now()}_${capturedPages.length}`,
-          uri: photo.uri,
-          originalUri: photo.uri,
+          uri: norm.uri,
+          originalUri: norm.uri,
           rotation: 0,
           filter: 'doc',
           crop: earlyCrop,
           corners: earlyCorners,
-          width: photo.width,
-          height: photo.height,
+          width: norm.width,
+          height: norm.height,
         };
 
         if (cameraMode === 'single') {
@@ -258,20 +302,44 @@ export const LiveScannerCamera: React.FC<LiveScannerCameraProps> = ({
   });
 
   return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle="fullScreen"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
     <View style={styles.container}>
       {/* Live Camera View */}
-      {hasPermission ? (
+      {hasPermission === null ? (
+        <View style={styles.permissionBox}>
+          <ActivityIndicator size="large" color={primaryColor} />
+          <Text style={[styles.permissionText, { marginTop: 14 }]}>Initializing Camera...</Text>
+        </View>
+      ) : hasPermission ? (
         <CameraView
           ref={cameraRef}
           style={StyleSheet.absoluteFill}
           facing="back"
           enableTorch={torchOn}
+          onCameraReady={() => setIsCameraReady(true)}
         />
       ) : (
         <View style={styles.permissionBox}>
-          <Text style={styles.permissionText}>Camera permission is required</Text>
-          <TouchableOpacity onPress={requestCameraPerms} style={styles.permBtn}>
-            <Text style={{ color: '#ffffff', fontWeight: '700' }}>Grant Permission</Text>
+          <Text style={styles.permissionText}>Camera permission is required to scan documents</Text>
+          <TouchableOpacity
+            onPress={() => {
+              if (!canAskAgain) {
+                Linking.openSettings();
+              } else {
+                requestCameraPerms();
+              }
+            }}
+            style={[styles.permBtn, { backgroundColor: primaryColor }]}
+          >
+            <Text style={{ color: '#ffffff', fontWeight: '700' }}>
+              {canAskAgain ? 'Grant Permission' : 'Open App Settings'}
+            </Text>
           </TouchableOpacity>
         </View>
       )}
@@ -464,11 +532,11 @@ export const LiveScannerCamera: React.FC<LiveScannerCameraProps> = ({
           {/* Center: Circular Shutter Button */}
           <TouchableOpacity
             onPress={handleCapturePhoto}
-            style={styles.shutterRing}
+            style={[styles.shutterRing, (!isCameraReady && hasPermission) && { opacity: 0.5 }]}
             activeOpacity={0.7}
-            disabled={isCapturing}
+            disabled={isCapturing || !isCameraReady}
           >
-            {isCapturing ? (
+            {isCapturing || (hasPermission && !isCameraReady) ? (
               <ActivityIndicator size="small" color="#ffffff" />
             ) : (
               <View style={[styles.shutterCore, { backgroundColor: primaryColor }]} />
@@ -518,6 +586,7 @@ export const LiveScannerCamera: React.FC<LiveScannerCameraProps> = ({
         </View>
       ) : null}
     </View>
+    </Modal>
   );
 };
 

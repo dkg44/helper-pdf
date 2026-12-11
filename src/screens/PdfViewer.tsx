@@ -24,28 +24,42 @@ if (Platform.OS !== 'web') {
 
 import appIcon from '../assets/icon.png';
 import appIconDark from '../assets/icon_dark.png';
+import appIconMidnight from '../assets/icon_midnight.png';
+import appIconForest from '../assets/icon_forest.png';
 
-// ── Persistent Cached Brand Logo (Zero Flicker, Zero Fade Duration, Never Disappears) ──
-const CachedAppLogo = React.memo(({ isDark, size = 33 }: { isDark: boolean; size?: number }) => (
+const THEME_LOGOS = {
+  light: appIcon,
+  dark: appIconDark,
+  midnight: appIconMidnight,
+  forest: appIconForest,
+} as const;
+
+// ── Persistent Cached Brand Logo (Zero Flicker, Zero Fade Duration, Theme-Aware) ──
+const CachedAppLogo = React.memo(({
+  theme = 'dark',
+  accentColor,
+  size = 33,
+}: {
+  theme?: keyof typeof THEME_LOGOS;
+  accentColor?: string;
+  size?: number;
+}) => (
   <View style={{
     width: size, height: size, borderRadius: size * 0.25,
     overflow: 'hidden',
-    backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.03)',
+    backgroundColor: theme === 'light' ? 'rgba(99,102,241,0.08)' : 'rgba(255,255,255,0.06)',
     borderWidth: 1,
-    borderColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.08)',
+    borderColor: accentColor ? accentColor + '45' : (theme === 'light' ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.12)'),
   }}>
-    <Image
-      source={appIcon}
-      style={{ width: size, height: size, position: 'absolute', opacity: isDark ? 0 : 1 }}
-      resizeMode="cover"
-      fadeDuration={0}
-    />
-    <Image
-      source={appIconDark}
-      style={{ width: size, height: size, position: 'absolute', opacity: isDark ? 1 : 0 }}
-      resizeMode="cover"
-      fadeDuration={0}
-    />
+    {(Object.keys(THEME_LOGOS) as Array<keyof typeof THEME_LOGOS>).map((key) => (
+      <Image
+        key={key}
+        source={THEME_LOGOS[key]}
+        style={{ width: size, height: size, position: 'absolute', opacity: theme === key ? 1 : 0 }}
+        resizeMode="cover"
+        fadeDuration={0}
+      />
+    ))}
   </View>
 ));
 
@@ -94,6 +108,24 @@ export const formatRecentFileSize = (bytes?: number): string => {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+const extractPdfFileName = (rawUri: string, providedName?: string | null): string => {
+  if (providedName && providedName.trim()) return providedName.trim();
+  try {
+    const withoutQuery = rawUri.split('?')[0].split('#')[0];
+    const decoded = decodeURIComponent(withoutQuery);
+    const lastSeg = decoded.split('/').filter(Boolean).pop() || '';
+    const cleanSeg = lastSeg.includes(':') ? (lastSeg.split(':').pop() || lastSeg) : lastSeg;
+    if (!cleanSeg || /^\d+$/.test(cleanSeg)) {
+      return cleanSeg ? `Document_${cleanSeg}.pdf` : 'Document.pdf';
+    }
+    return cleanSeg.toLowerCase().endsWith('.pdf') || cleanSeg.includes('.')
+      ? cleanSeg
+      : `${cleanSeg}.pdf`;
+  } catch {
+    return 'Document.pdf';
+  }
 };
 
 const STORAGE_RECENT = '@pdfReader_recentFiles';
@@ -203,7 +235,10 @@ var THEME_FILTERS = {
 };
 
 function applyThemeFilter(key, bg, deep) {
-  if (bg) { document.body.style.background = bg; }
+  if (bg) {
+    document.documentElement.style.background = bg;
+    document.body.style.background = bg;
+  }
   var filter = (deep !== false) ? (THEME_FILTERS[key] || 'none') : 'none';
   var styleEl = document.getElementById('theme-filter-style');
   if (!styleEl) {
@@ -1239,12 +1274,14 @@ export default function StandalonePdfReader({
   initialUri,
   initialName,
   initialBase64,
+  initialOpenKey,
   hasAppHeader = false,
 }: {
   onClose: () => void;
   initialUri?: string | null;
   initialName?: string | null;
   initialBase64?: string | null;
+  initialOpenKey?: number;
   hasAppHeader?: boolean;
 }) {
   const { colors, theme: appTheme, toggleTheme: toggleAppTheme } = useTheme();
@@ -1331,6 +1368,14 @@ export default function StandalonePdfReader({
   const rBg = rt.bg ?? colors.bg;
   const rText = rt.text ?? colors.text;
   const rMuted = rt.muted ?? colors.muted;
+  const effectiveWebBg = rt.bg ?? colors.bg;
+  const effectiveFilterKey = themeKey === 'app' && appTheme === 'light' ? 'white' : themeKey;
+
+  // App theme shortcut prioritizes screen colors without modifying PDF page theme filters
+  const handleToggleAppTheme = async () => {
+    setThemeKey('app');
+    await toggleAppTheme();
+  };
 
   // Screen dimensions — listen for rotation, then tell the WebView to re-render pages at new width
   const [screenDims, setScreenDims] = useState(() => Dimensions.get('window'));
@@ -1372,6 +1417,72 @@ export default function StandalonePdfReader({
   const [loading, setLoading] = useState(false);
   const [loadProgress, setLoadProgress] = useState('');
   const [showTheme, setShowTheme] = useState(false);
+  const [showLogoTour, setShowLogoTour] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
+  const logoScaleAnim = useRef(new Animated.Value(0.85)).current;
+
+  const TOUR_PAGES: Array<{
+    tab: NavTabType;
+    badge: string;
+    title: string;
+    desc: string;
+    highlight: string;
+  }> = [
+    {
+      tab: 'home',
+      badge: 'Page 1 of 4 • Home & Themes',
+      title: 'Home, Search & Theme Controls',
+      desc: 'Search PDFs, launch quick converters, or reopen Recent Files. Tap the top-right theme chip for screen colors, and the Coffee Mug icon for PDF reading themes.',
+      highlight: 'Top bar: Drive, Coffee Mug (PDF Theme) & Screen Theme',
+    },
+    {
+      tab: 'files',
+      badge: 'Page 2 of 4 • Files & Cloud',
+      title: 'Device Files & Google Drive',
+      desc: 'Browse local PDFs on your device, connect Google Drive folders, and open, share, or send documents to other apps from one place.',
+      highlight: 'Quick browse: Device storage, Google Drive & Recent list',
+    },
+    {
+      tab: 'scan',
+      badge: 'Page 3 of 4 • Clear Scanner',
+      title: 'Smart Document & ID Scanner',
+      desc: 'Scan paper pages with auto-crop & Clear Scan filters, import existing PDFs to reorder pages, or combine front & back ID cards onto 1 page.',
+      highlight: 'Scanner Studio: Camera scan, PDF import & Dual-ID combine',
+    },
+    {
+      tab: 'tools',
+      badge: 'Page 4 of 4 • Offline Tools',
+      title: 'Offline PDF Converters & Compression',
+      desc: 'Convert PDF ↔ Word, JPG/PNG images, and Text to PDF, or compress large PDFs — 100% locally on your device.',
+      highlight: 'All converters work offline right on your phone',
+    },
+  ];
+
+  const closeLogoTour = useCallback(() => {
+    setShowLogoTour(false);
+    if (tourStep >= 1) {
+      setNavTab('home');
+    }
+  }, [tourStep]);
+
+  const goToTourStep = useCallback((nextStep: number) => {
+    setTourStep(nextStep);
+    if (nextStep >= 1 && nextStep <= TOUR_PAGES.length) {
+      setNavTab(TOUR_PAGES[nextStep - 1].tab);
+    }
+  }, []);
+
+  const openLogoTour = useCallback(() => {
+    setTourStep(0);
+    setShowLogoTour(true);
+    logoScaleAnim.setValue(0.82);
+    Animated.spring(logoScaleAnim, {
+      toValue: 1,
+      friction: 6,
+      tension: 70,
+      useNativeDriver: true,
+    }).start();
+  }, [logoScaleAnim]);
   const [showSearch, setShowSearch] = useState(false);
   const [showJump, setShowJump] = useState(false);
   const [showBookmarks, setShowBookmarks] = useState(false);
@@ -1571,7 +1682,13 @@ export default function StandalonePdfReader({
       setTtsPage(1);
       setBookmarks([]);
       stopSpeaking();
-      const fileName = name ?? uri.split('/').pop() ?? 'document.pdf';
+      setShowDriveModal(false);
+      setShowRecent(false);
+      setShowTheme(false);
+      setShowIndexModal(false);
+      setShowBookmarks(false);
+      setShowSearch(false);
+      const fileName = extractPdfFileName(uri, name);
       setPdfUri(uri);
       setPdfName(fileName);
       setActiveTab('read');
@@ -1703,21 +1820,39 @@ export default function StandalonePdfReader({
             localUri = downloadRes.uri;
           }
         } else if (uri.startsWith('content://')) {
-          setLoadProgress('Caching external PDF\u2026');
-          const cacheUri = FileSystem.cacheDirectory + 'temp_import.pdf';
+          setLoadProgress('Importing external PDF\u2026');
+          const importDir = `${FileSystem.documentDirectory}imported_pdfs/`;
           try {
-            const fileInfo = await FileSystem.getInfoAsync(cacheUri);
-            if (fileInfo.exists) {
-              await FileSystem.deleteAsync(cacheUri, { idempotent: true });
+            const dirInfo = await FileSystem.getInfoAsync(importDir);
+            if (!dirInfo.exists) {
+              await FileSystem.makeDirectoryAsync(importDir, { intermediates: true });
             }
           } catch (_) { }
-          await FileSystem.copyAsync({
-            from: uri,
-            to: cacheUri,
-          });
-          localUri = cacheUri;
+          const safeBase = fileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-60) || 'imported.pdf';
+          const destUri = `${importDir}${Date.now()}_${safeBase}`;
+          try {
+            await FileSystem.copyAsync({
+              from: uri,
+              to: destUri,
+            });
+            localUri = destUri;
+          } catch {
+            // Fallback for Android content providers where copyAsync is unsupported
+            const directB64 = await FileSystem.readAsStringAsync(uri, { encoding: 'base64' });
+            await FileSystem.writeAsStringAsync(destUri, directB64, { encoding: 'base64' });
+            localUri = destUri;
+          }
+          setPdfUri(localUri);
         }
-        b64 = await FileSystem.readAsStringAsync(localUri, { encoding: 'base64' });
+        try {
+          b64 = await FileSystem.readAsStringAsync(localUri, { encoding: 'base64' });
+        } catch (readErr) {
+          if (localUri.startsWith('file://')) {
+            b64 = await FileSystem.readAsStringAsync(decodeURI(localUri), { encoding: 'base64' });
+          } else {
+            throw readErr;
+          }
+        }
       }
       setPdfBase64(b64);
       let resolvedSize: number | undefined;
@@ -1729,7 +1864,8 @@ export default function StandalonePdfReader({
           }
         } catch {}
       }
-      saveRecent({ uri, name: fileName, openedAt: Date.now(), size: resolvedSize });
+      const persistentRecentUri = uri.startsWith('content://') ? localUri : uri;
+      saveRecent({ uri: persistentRecentUri, name: fileName, openedAt: Date.now(), size: resolvedSize });
     } catch (err: any) {
       Alert.alert('Error', 'Failed to open PDF: ' + (err?.message ?? 'Unknown error'));
       setLoading(false);
@@ -1786,7 +1922,7 @@ export default function StandalonePdfReader({
         loadFromUri(initialUri, initialName || undefined);
       }
     }
-  }, [initialUri, initialName, initialBase64]);
+  }, [initialUri, initialName, initialBase64, initialOpenKey]);
 
   // Pulse animation for TTS
   useEffect(() => {
@@ -3102,8 +3238,9 @@ export default function StandalonePdfReader({
     // Use a small delay to ensure WebView is fully ready
     setTimeout(() => {
       sendCmd({ action: 'LOAD', base64: pdfBase64 });
+      sendCmd({ action: 'THEME', key: effectiveFilterKey, bg: effectiveWebBg, deep: deepThemeEnabled });
     }, 100);
-  }, [pdfBase64, sendCmd]);
+  }, [pdfBase64, sendCmd, effectiveFilterKey, effectiveWebBg, deepThemeEnabled]);
 
   const handleWebViewMessage = useCallback((event: any) => {
     try {
@@ -3227,8 +3364,8 @@ export default function StandalonePdfReader({
 
   // Apply theme to WebView when theme changes
   useEffect(() => {
-    sendCmd({ action: 'THEME', key: themeKey, bg: rt.webBg, deep: deepThemeEnabled });
-  }, [themeKey, rt.webBg, deepThemeEnabled, sendCmd]);
+    sendCmd({ action: 'THEME', key: effectiveFilterKey, bg: effectiveWebBg, deep: deepThemeEnabled });
+  }, [effectiveFilterKey, effectiveWebBg, deepThemeEnabled, sendCmd]);
 
   // Keep savedPageRef always up-to-date whenever currentPage changes
   useEffect(() => {
@@ -3329,7 +3466,7 @@ export default function StandalonePdfReader({
   // ---------------------------------------------------------------------------
   const viewerHtml = useMemo(
     () => {
-      let html = buildViewerHtml(rt.webBg, rt.text ?? colors.text, topPadding, hasAppHeader);
+      let html = buildViewerHtml(effectiveWebBg, rt.text ?? colors.text, topPadding, hasAppHeader);
       if (Platform.OS === 'web' && pdfBase64) {
         html = html.replace('pdfjsLib.GlobalWorkerOptions.workerSrc=', `window.PDF_BASE64 = "${pdfBase64}"; pdfjsLib.GlobalWorkerOptions.workerSrc=`);
       }
@@ -4117,6 +4254,54 @@ export default function StandalonePdfReader({
     );
   };
 
+  const renderDeepThemeShortcut = () => (
+    <TouchableOpacity
+      onPress={() => setShowTheme(true)}
+      style={{
+        width: 28,
+        height: 28,
+        borderRadius: 14,
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: deepThemeEnabled ? colors.primary + '25' : colors.primary + '14',
+        borderColor: deepThemeEnabled ? colors.primary : colors.primary + '30',
+        borderWidth: 1,
+      }}
+      activeOpacity={0.7}
+      hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+      accessibilityLabel="Reader and Deep Theme"
+    >
+      <Coffee size={14} color={deepThemeEnabled ? colors.primary : rText} />
+    </TouchableOpacity>
+  );
+
+  const renderAppThemeChip = () => (
+    <TouchableOpacity
+      onPress={handleToggleAppTheme}
+      style={{
+        height: 28,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+        backgroundColor: colors.primary + '16',
+        borderColor: colors.primary + '35',
+        borderWidth: 1,
+        paddingHorizontal: 8,
+        borderRadius: 14,
+      }}
+      activeOpacity={0.7}
+      hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+    >
+      {appTheme === 'light' && <Moon size={12} color={colors.primary} />}
+      {appTheme === 'dark' && <Sun size={12} color={colors.primary} />}
+      {appTheme === 'midnight' && <Star size={12} color={colors.primary} />}
+      {appTheme === 'forest' && <Leaf size={12} color={colors.primary} />}
+      <Text style={{ fontSize: 10, fontWeight: '800', color: colors.primary, textTransform: 'capitalize' }}>
+        {appTheme}
+      </Text>
+    </TouchableOpacity>
+  );
+
   const renderTopBar = () => {
     // When no PDF is loaded: do not render top navbar during scan tab
     if (!hasPdf) {
@@ -4129,15 +4314,20 @@ export default function StandalonePdfReader({
           borderBottomColor: rMuted + '25',
           paddingTop: hasAppHeader ? 0 : (topPadding + 6),
           paddingBottom: 8,
-          paddingHorizontal: 16,
+          paddingHorizontal: 14,
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'space-between',
         }]}>
-          {/* Logo + Brand: Helper PDF / reader & scanner */}
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-            <CachedAppLogo isDark={isDark} size={33} />
-            <View style={{ justifyContent: 'center' }}>
+          {/* Logo + Brand: Helper PDF / reader & scanner (tap for full logo & app tour) */}
+          <TouchableOpacity
+            onPress={openLogoTour}
+            activeOpacity={0.8}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 9, flexShrink: 1 }}
+            accessibilityLabel="Helper PDF logo and app tour"
+          >
+            <CachedAppLogo theme={appTheme} accentColor={colors.primary} size={33} />
+            <View style={{ justifyContent: 'center', flexShrink: 1 }}>
               <Text style={{ fontSize: 15.5, fontWeight: '900', color: rText, letterSpacing: -0.3, lineHeight: 18 }} numberOfLines={1}>
                 Helper PDF
               </Text>
@@ -4145,78 +4335,63 @@ export default function StandalonePdfReader({
                 reader & scanner
               </Text>
             </View>
-          </View>
+          </TouchableOpacity>
 
-          {/* Right Action Icons: On Files tab show rich reader toolbar with Google Drive logo; on Scan keep minimal */}
+          {/* Right Action Icons: Small, consistent icon and button sizes across Home, Files, and Tools */}
           {navTab === 'files' ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <TouchableOpacity style={s.hBtn} onPress={handlePickDocument}>
-                <FolderOpen size={19} color={rText} />
+              <TouchableOpacity
+                style={[s.hBtn, { width: 28, height: 28, borderRadius: 14 }]}
+                onPress={handlePickDocument}
+                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+              >
+                <FolderOpen size={14} color={rText} />
               </TouchableOpacity>
               <TouchableOpacity
-                style={[s.hBtn, showDriveModal && { backgroundColor: colors.primary + '25', borderRadius: 8 }]}
+                style={[
+                  s.hBtn,
+                  {
+                    width: 28,
+                    height: 28,
+                    borderRadius: 14,
+                    backgroundColor: showDriveModal ? colors.primary + '25' : colors.primary + '14',
+                    borderColor: colors.primary + '30',
+                    borderWidth: 1,
+                  },
+                ]}
                 onPress={() => setShowDriveModal(!showDriveModal)}
+                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
               >
-                <GoogleDriveIcon size={20} />
-              </TouchableOpacity>
-              <TouchableOpacity style={s.hBtn} onPress={() => setShowRecent(true)}>
-                <Clock size={19} color={rText} />
+                <GoogleDriveIcon size={14} />
               </TouchableOpacity>
               <TouchableOpacity
-                onPress={toggleAppTheme}
-                style={{
-                  flexDirection: 'row', alignItems: 'center', gap: 4,
-                  backgroundColor: colors.primary + '16',
-                  borderColor: colors.primary + '35', borderWidth: 1,
-                  paddingHorizontal: 9, paddingVertical: 6,
-                  borderRadius: 16, marginLeft: 2,
-                }}
-                activeOpacity={0.7}
+                style={[s.hBtn, { width: 28, height: 28, borderRadius: 14 }]}
+                onPress={() => setShowRecent(true)}
+                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
               >
-                {appTheme === 'light' && <Moon size={14} color={colors.primary} />}
-                {appTheme === 'dark' && <Sun size={14} color={colors.primary} />}
-                {appTheme === 'midnight' && <Star size={14} color={colors.primary} />}
-                {appTheme === 'forest' && <Leaf size={14} color={colors.primary} />}
-                <Text style={{ fontSize: 10.5, fontWeight: '800', color: colors.primary, textTransform: 'capitalize' }}>
-                  {appTheme}
-                </Text>
+                <Clock size={14} color={rText} />
               </TouchableOpacity>
+              {renderDeepThemeShortcut()}
+              {renderAppThemeChip()}
             </View>
           ) : (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
               <TouchableOpacity
                 onPress={() => setShowDriveModal(true)}
                 style={{
-                  width: 36, height: 36, borderRadius: 18,
+                  width: 28, height: 28, borderRadius: 14,
                   alignItems: 'center', justifyContent: 'center',
                   backgroundColor: colors.primary + '14',
                   borderColor: colors.primary + '30', borderWidth: 1,
                 }}
                 activeOpacity={0.7}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
               >
-                <GoogleDriveIcon size={19} />
+                <GoogleDriveIcon size={14} />
               </TouchableOpacity>
 
-              <TouchableOpacity
-                onPress={toggleAppTheme}
-                style={{
-                  flexDirection: 'row', alignItems: 'center', gap: 5,
-                  backgroundColor: colors.primary + '16',
-                  borderColor: colors.primary + '35', borderWidth: 1,
-                  paddingHorizontal: 11, paddingVertical: 7,
-                  borderRadius: 18,
-                }}
-                activeOpacity={0.7}
-              >
-                {appTheme === 'light' && <Moon size={14} color={colors.primary} />}
-                {appTheme === 'dark' && <Sun size={14} color={colors.primary} />}
-                {appTheme === 'midnight' && <Star size={14} color={colors.primary} />}
-                {appTheme === 'forest' && <Leaf size={14} color={colors.primary} />}
-                <Text style={{ fontSize: 11, fontWeight: '800', color: colors.primary, textTransform: 'capitalize' }}>
-                  {appTheme}
-                </Text>
-              </TouchableOpacity>
+              {renderDeepThemeShortcut()}
+              {renderAppThemeChip()}
             </View>
           )}
         </View>
@@ -4251,7 +4426,7 @@ export default function StandalonePdfReader({
             )}
 
             <View style={{ marginLeft: 2, marginRight: 4 }}>
-              <CachedAppLogo isDark={isDark} size={27} />
+              <CachedAppLogo theme={appTheme} accentColor={colors.primary} size={27} />
             </View>
 
             {hasPdf && !showDriveModal && (
@@ -4300,7 +4475,7 @@ export default function StandalonePdfReader({
                   <Wrench size={18} color={colors.primary} />
                 </TouchableOpacity>
                 <TouchableOpacity style={s.hBtn} onPress={() => setShowTheme(true)}>
-                  <Coffee size={18} color={rText} />
+                  <Coffee size={18} color={deepThemeEnabled ? colors.primary : rText} />
                 </TouchableOpacity>
                 <TouchableOpacity style={s.hBtn} onPress={handlePickDocument}>
                   <FolderOpen size={18} color={rText} />
@@ -4318,28 +4493,9 @@ export default function StandalonePdfReader({
             )}
 
             {!hasPdf && (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
-                {/* App theme toggle chip */}
-                <TouchableOpacity
-                  onPress={toggleAppTheme}
-                  style={{
-                    flexDirection: 'row', alignItems: 'center', gap: 4,
-                    backgroundColor: colors.primary + '18',
-                    borderColor: colors.primary + '40',
-                    borderWidth: 1,
-                    paddingHorizontal: 10, paddingVertical: 5, borderRadius: 16,
-                    marginRight: 4,
-                  }}
-                  activeOpacity={0.75}
-                >
-                  {appTheme === 'light' && <Moon size={14} color={colors.primary} />}
-                  {appTheme === 'dark' && <Sun size={14} color={colors.primary} />}
-                  {appTheme === 'midnight' && <Star size={14} color={colors.primary} />}
-                  {appTheme === 'forest' && <Leaf size={14} color={colors.primary} />}
-                  <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.primary, textTransform: 'capitalize' }}>
-                    {appTheme}
-                  </Text>
-                </TouchableOpacity>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                {renderDeepThemeShortcut()}
+                {renderAppThemeChip()}
                 <TouchableOpacity style={s.hBtn} onPress={handlePickDocument}>
                   <FolderOpen size={18} color={rText} />
                 </TouchableOpacity>
@@ -4435,7 +4591,7 @@ export default function StandalonePdfReader({
 
   return (
     <View style={[s.root, { backgroundColor: rBg, overflow: 'hidden' }]}>
-      <StatusBar style={themeKey === 'white' || themeKey === 'sepia' ? 'dark' : 'light'} />
+      <StatusBar style={themeKey === 'white' || themeKey === 'sepia' || (themeKey === 'app' && appTheme === 'light') ? 'dark' : 'light'} />
 
       {renderTopBar()}
 
@@ -4537,8 +4693,9 @@ export default function StandalonePdfReader({
               );
             }}
             themeKey={appTheme}
-            toggleTheme={toggleAppTheme}
+            toggleTheme={handleToggleAppTheme}
             onTheme={() => setShowTheme(true)}
+            onOpenTour={openLogoTour}
             onOpenScannedPdf={async (uri: string, name: string) => {
               try {
                 setOpenedFromScan(true);
@@ -4746,8 +4903,17 @@ export default function StandalonePdfReader({
                       </TouchableOpacity>
                     ))}
                   </View>
-                  <TouchableOpacity style={[s.smallBtn, { borderColor: rMuted + '40' }]} onPress={() => setShowTheme(true)}>
-                    <Coffee size={14} color={rText} />
+                  <TouchableOpacity
+                    style={[
+                      s.smallBtn,
+                      {
+                        borderColor: deepThemeEnabled ? colors.primary : rMuted + '40',
+                        backgroundColor: deepThemeEnabled ? colors.primary + '20' : 'transparent',
+                      },
+                    ]}
+                    onPress={() => setShowTheme(true)}
+                  >
+                    <Coffee size={14} color={deepThemeEnabled ? colors.primary : rText} />
                   </TouchableOpacity>
                 </View>
 
@@ -5358,7 +5524,25 @@ export default function StandalonePdfReader({
       <Modal visible={showTheme} transparent animationType="slide" onRequestClose={() => setShowTheme(false)}>
         <View style={s.modalOverlay}>
           <View style={[s.sheet, { backgroundColor: colors.card }]}>
-            <Text style={[s.sheetTitle, { color: colors.text }]}>Reader Theme</Text>
+            <Text style={[s.sheetTitle, { color: colors.text, marginBottom: 6 }]}>Reader Theme</Text>
+            <View style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              backgroundColor: colors.primary + '12',
+              borderColor: colors.primary + '28',
+              borderWidth: 1,
+              borderRadius: 10,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              marginBottom: 14,
+            }}>
+              <Coffee size={13} color={colors.primary} />
+              <Text style={{ fontSize: 11.5, color: colors.muted, fontWeight: '600', flexShrink: 1 }}>
+                Use this menu to change PDF reading theme & page colors
+              </Text>
+            </View>
             <View style={s.themeGrid}>
               {READER_THEMES.map(t => (
                 <TouchableOpacity
@@ -5419,6 +5603,311 @@ export default function StandalonePdfReader({
             </TouchableOpacity>
           </View>
         </View>
+      </Modal>
+
+      {/* ── Full Logo Showcase & Transparent Page-by-Page Tour Modal ── */}
+      <Modal
+        visible={showLogoTour}
+        transparent
+        animationType="fade"
+        onRequestClose={closeLogoTour}
+      >
+        {tourStep === 0 ? (
+          <View style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.72)',
+            justifyContent: 'center',
+            alignItems: 'center',
+            padding: 20,
+          }}>
+            <View style={{
+              width: '100%',
+              maxWidth: 380,
+              backgroundColor: colors.card,
+              borderRadius: 24,
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: 22,
+              alignItems: 'center',
+            }}>
+              <TouchableOpacity
+                onPress={closeLogoTour}
+                style={{
+                  position: 'absolute',
+                  top: 14,
+                  right: 14,
+                  width: 32,
+                  height: 32,
+                  borderRadius: 16,
+                  backgroundColor: colors.bg,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  zIndex: 2,
+                }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <X size={16} color={colors.muted} />
+              </TouchableOpacity>
+
+              <Animated.View style={{
+                transform: [{ scale: logoScaleAnim }],
+                width: 184,
+                height: 184,
+                borderRadius: 40,
+                overflow: 'hidden',
+                borderWidth: 2,
+                borderColor: colors.primary + '55',
+                backgroundColor: colors.bg,
+                shadowColor: colors.primary,
+                shadowOffset: { width: 0, height: 10 },
+                shadowOpacity: 0.35,
+                shadowRadius: 20,
+                elevation: 12,
+                marginTop: 8,
+                marginBottom: 18,
+              }}>
+                <Image
+                  source={THEME_LOGOS[appTheme] || appIcon}
+                  style={{ width: '100%', height: '100%' }}
+                  resizeMode="contain"
+                />
+              </Animated.View>
+
+              <Text style={{ fontSize: 24, fontWeight: '900', color: colors.text, letterSpacing: -0.4 }}>
+                Helper PDF
+              </Text>
+              <Text style={{
+                fontSize: 11.5,
+                fontWeight: '800',
+                color: colors.primary,
+                letterSpacing: 1,
+                textTransform: 'uppercase',
+                marginTop: 3,
+                marginBottom: 10,
+              }}>
+                Reader & Scanner
+              </Text>
+              <Text style={{
+                fontSize: 13,
+                color: colors.muted,
+                textAlign: 'center',
+                lineHeight: 19,
+                marginBottom: 20,
+              }}>
+                Read, listen, scan, and convert your PDFs & documents offline — fast and private.
+              </Text>
+
+              <View style={{ flexDirection: 'row', gap: 10, width: '100%' }}>
+                <TouchableOpacity
+                  onPress={closeLogoTour}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 13,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    alignItems: 'center',
+                  }}
+                >
+                  <Text style={{ fontSize: 13.5, fontWeight: '700', color: colors.muted }}>Close</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => goToTourStep(1)}
+                  style={{
+                    flex: 1.6,
+                    paddingVertical: 13,
+                    borderRadius: 12,
+                    backgroundColor: colors.primary,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <Sparkles size={16} color="#fff" />
+                  <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#fff' }}>Start Tour</Text>
+                  <ChevronRight size={16} color="#fff" />
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        ) : (
+          (() => {
+            const stepData = TOUR_PAGES[tourStep - 1] || TOUR_PAGES[0];
+            const isLast = tourStep === TOUR_PAGES.length;
+            const stepIcon =
+              stepData.tab === 'home' ? <Home size={20} color={colors.primary} /> :
+              stepData.tab === 'files' ? <FolderOpen size={20} color={colors.primary} /> :
+              stepData.tab === 'scan' ? <ScanLine size={20} color={colors.primary} /> :
+              <Wrench size={20} color={colors.primary} />;
+
+            return (
+              <View style={{
+                flex: 1,
+                backgroundColor: isDark ? 'rgba(0,0,0,0.22)' : 'rgba(0,0,0,0.14)',
+                justifyContent: 'space-between',
+                paddingTop: topPadding + 56,
+                paddingBottom: 78 + Math.max(insets.bottom || 0, 10),
+                paddingHorizontal: 14,
+              }}>
+                {/* Top floating callout pill pointing to live page header */}
+                <View style={{ alignItems: stepData.tab === 'home' ? 'flex-end' : 'center' }}>
+                  <View style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    backgroundColor: isDark ? 'rgba(15,23,42,0.88)' : 'rgba(255,255,255,0.92)',
+                    borderColor: colors.primary + '55',
+                    borderWidth: 1,
+                    borderRadius: 14,
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    shadowColor: '#000',
+                    shadowOffset: { width: 0, height: 3 },
+                    shadowOpacity: 0.16,
+                    shadowRadius: 8,
+                    elevation: 6,
+                  }}>
+                    <Sparkles size={12} color={colors.primary} />
+                    <Text style={{ fontSize: 11, fontWeight: '800', color: colors.text }}>
+                      {stepData.highlight}
+                    </Text>
+                  </View>
+                </View>
+
+                {/* Translucent floating tour card showing live page behind */}
+                <View style={{
+                  width: '100%',
+                  backgroundColor: isDark ? 'rgba(15, 23, 42, 0.90)' : 'rgba(255, 255, 255, 0.93)',
+                  borderRadius: 20,
+                  borderWidth: 1.5,
+                  borderColor: colors.primary + '55',
+                  padding: 16,
+                  shadowColor: '#000',
+                  shadowOffset: { width: 0, height: 8 },
+                  shadowOpacity: 0.25,
+                  shadowRadius: 16,
+                  elevation: 12,
+                }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                      <View style={{
+                        width: 38,
+                        height: 38,
+                        borderRadius: 12,
+                        backgroundColor: colors.primary + '18',
+                        borderWidth: 1,
+                        borderColor: colors.primary + '35',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}>
+                        {stepIcon}
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{
+                          fontSize: 10.5,
+                          fontWeight: '800',
+                          color: colors.primary,
+                          letterSpacing: 0.6,
+                          textTransform: 'uppercase',
+                        }}>
+                          {stepData.badge}
+                        </Text>
+                        <Text style={{ fontSize: 15.5, fontWeight: '900', color: colors.text, marginTop: 1 }}>
+                          {stepData.title}
+                        </Text>
+                      </View>
+                    </View>
+                    <TouchableOpacity
+                      onPress={closeLogoTour}
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 14,
+                        backgroundColor: colors.bg,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <X size={14} color={colors.muted} />
+                    </TouchableOpacity>
+                  </View>
+
+                  <Text style={{
+                    fontSize: 12.5,
+                    color: colors.muted,
+                    lineHeight: 18.5,
+                    marginBottom: 14,
+                  }}>
+                    {stepData.desc}
+                  </Text>
+
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <View style={{ flexDirection: 'row', gap: 5, alignItems: 'center' }}>
+                      {TOUR_PAGES.map((_, idx) => (
+                        <View
+                          key={idx}
+                          style={{
+                            width: idx + 1 === tourStep ? 18 : 6,
+                            height: 6,
+                            borderRadius: 3,
+                            backgroundColor: idx + 1 === tourStep ? colors.primary : colors.border,
+                          }}
+                        />
+                      ))}
+                    </View>
+
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <TouchableOpacity
+                        onPress={() => goToTourStep(Math.max(0, tourStep - 1))}
+                        style={{
+                          paddingHorizontal: 12,
+                          paddingVertical: 9,
+                          borderRadius: 10,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 3,
+                        }}
+                      >
+                        <ChevronLeft size={14} color={colors.muted} />
+                        <Text style={{ fontSize: 12, fontWeight: '700', color: colors.muted }}>
+                          {tourStep === 1 ? 'Logo' : 'Back'}
+                        </Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        onPress={() => {
+                          if (isLast) {
+                            closeLogoTour();
+                          } else {
+                            goToTourStep(tourStep + 1);
+                          }
+                        }}
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 9,
+                          borderRadius: 10,
+                          backgroundColor: colors.primary,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                        }}
+                      >
+                        <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#fff' }}>
+                          {isLast ? 'Finish' : 'Next Page'}
+                        </Text>
+                        {isLast ? <Check size={14} color="#fff" /> : <ChevronRight size={14} color="#fff" />}
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                </View>
+              </View>
+            );
+          })()
+        )}
       </Modal>
 
       {/* ── Jump to Page ─────────────────────────────────────────── */}
@@ -5729,6 +6218,7 @@ function EmptyState({
   themeKey,
   toggleTheme,
   onTheme,
+  onOpenTour,
   onOpenScannedPdf,
   navTab,
   setNavTab,
@@ -5746,6 +6236,7 @@ function EmptyState({
   themeKey: string;
   toggleTheme: () => Promise<void>;
   onTheme: () => void;
+  onOpenTour: () => void;
   onOpenScannedPdf?: (uri: string, name: string) => Promise<void>;
   navTab: NavTabType;
   setNavTab: (tab: NavTabType) => void;
@@ -5948,19 +6439,24 @@ function EmptyState({
                   paddingBottom: 20,
                   paddingHorizontal: 24,
                 }}>
-                  <View style={{
-                    width: 86, height: 86, borderRadius: 24,
-                    overflow: 'hidden',
-                    shadowColor: primary, shadowOffset: { width: 0, height: 8 },
-                    shadowOpacity: 0.35, shadowRadius: 16,
-                    elevation: 10, marginBottom: 10,
-                  }}>
+                  <TouchableOpacity
+                    onPress={onOpenTour}
+                    activeOpacity={0.85}
+                    style={{
+                      width: 86, height: 86, borderRadius: 24,
+                      overflow: 'hidden',
+                      shadowColor: primary, shadowOffset: { width: 0, height: 8 },
+                      shadowOpacity: 0.35, shadowRadius: 16,
+                      elevation: 10, marginBottom: 10,
+                    }}
+                    accessibilityLabel="View full Helper PDF logo and start app tour"
+                  >
                     <Image
-                      source={isDark ? appIconDark : appIcon}
+                      source={THEME_LOGOS[themeKey as keyof typeof THEME_LOGOS] || appIcon}
                       style={{ width: 86, height: 86 }}
                       resizeMode="cover"
                     />
-                  </View>
+                  </TouchableOpacity>
                   <Text style={{
                     fontSize: 22, fontWeight: '900', color: rText,
                     letterSpacing: -0.5, marginBottom: 2,
@@ -5979,6 +6475,27 @@ function EmptyState({
                   }}>
                     Scan, convert, read & edit documents — all offline.
                   </Text>
+                  <TouchableOpacity
+                    onPress={onOpenTour}
+                    activeOpacity={0.75}
+                    style={{
+                      marginTop: 10,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      backgroundColor: primary + '16',
+                      borderColor: primary + '38',
+                      borderWidth: 1,
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 16,
+                    }}
+                  >
+                    <Sparkles size={13} color={primary} />
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: primary }}>
+                      App Tour
+                    </Text>
+                  </TouchableOpacity>
                 </View>
               )}
 
