@@ -120,7 +120,7 @@
       [
         "@react-native-google-signin/google-signin",
         {
-          "iosUrlScheme": "com.googleusercontent.apps.YOUR_IOS_CLIENT_ID"
+          "iosUrlScheme": "com.googleusercontent.apps.173151043292-50ic6j99krknmbv25e9brhh6olbt03f2"
         }
       ],
       [
@@ -141,6 +141,8 @@
       "expo-status-bar"
     ],
     "extra": {
+      "googleWebClientId": "173151043292-m9kbpfl97asketiakfvt968u4i7a79dt.apps.googleusercontent.com",
+      "googleIosClientId": "173151043292-50ic6j99krknmbv25e9brhh6olbt03f2.apps.googleusercontent.com",
       "eas": {
         "projectId": "31024e26-0a1e-4078-9a03-4536935b9a5c"
       }

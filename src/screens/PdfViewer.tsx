@@ -70,6 +70,7 @@ import * as Clipboard from 'expo-clipboard';
 import * as Sharing from 'expo-sharing';
 import * as ImagePicker from 'expo-image-picker';
 import * as Print from 'expo-print';
+import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { WebView } from 'react-native-webview';
 const WebViewAny = WebView as any;
@@ -133,6 +134,9 @@ const STORAGE_BOOKMARKS_PREFIX = '@pdfReader_bookmarks_';
 const STORAGE_GOOGLE_DRIVES = '@pdfReader_googleDrives';
 const STORAGE_OFFLINE_DRIVE = '@pdfReader_offlineDriveFiles';
 const OFFLINE_DRIVE_DIR = `${FileSystem.documentDirectory}offline_drive_pdfs/`;
+const DEFAULT_GOOGLE_WEB_CLIENT_ID = '173151043292-m9kbpfl97asketiakfvt968u4i7a79dt.apps.googleusercontent.com';
+const DEFAULT_GOOGLE_IOS_CLIENT_ID = '173151043292-50ic6j99krknmbv25e9brhh6olbt03f2.apps.googleusercontent.com';
+const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly', 'profile', 'email'];
 
 export interface ConnectedDrive {
   id: string;
@@ -2027,6 +2031,68 @@ export default function StandalonePdfReader({
   };
 
   // Google Drive Helpers
+  const resolveGoogleWebClientId = async (): Promise<string> => {
+    const storedKey = await AsyncStorage.getItem('google_web_client_id');
+    const extraKey = (Constants?.expoConfig?.extra as any)?.googleWebClientId;
+    return storedKey?.trim() || (typeof extraKey === 'string' ? extraKey.trim() : '') || DEFAULT_GOOGLE_WEB_CLIENT_ID;
+  };
+
+  const configureNativeGoogleSignin = (webClientId: string) => {
+    const config: Record<string, any> = {
+      webClientId,
+      offlineAccess: false,
+      scopes: GOOGLE_DRIVE_SCOPES,
+    };
+    if (Platform.OS === 'ios') {
+      const extraIosClientId = (Constants?.expoConfig?.extra as any)?.googleIosClientId;
+      config.iosClientId =
+        (typeof extraIosClientId === 'string' && extraIosClientId.trim()) ||
+        DEFAULT_GOOGLE_IOS_CLIENT_ID;
+    }
+    GoogleSignin.configure(config);
+  };
+
+  const acquireDriveAccessToken = async (): Promise<string> => {
+    if (!GoogleSignin || typeof GoogleSignin.getTokens !== 'function') return '';
+    try {
+      const tokens = await GoogleSignin.getTokens();
+      if (tokens?.accessToken) return tokens.accessToken;
+    } catch { }
+    if (typeof GoogleSignin.addScopes === 'function') {
+      try {
+        await GoogleSignin.addScopes({ scopes: GOOGLE_DRIVE_SCOPES });
+        const retryTokens = await GoogleSignin.getTokens();
+        return retryTokens?.accessToken || '';
+      } catch { }
+    }
+    return '';
+  };
+
+  const openDesktopGoogleAuth = (webClientId: string) => {
+    const redirect_uri = encodeURIComponent('https://www.upschelper.com/login');
+    const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${webClientId}&redirect_uri=${redirect_uri}&response_type=token&scope=${encodeURIComponent(GOOGLE_DRIVE_SCOPES.join(' '))}&prompt=select_account`;
+    if (typeof window !== 'undefined' && (window as any).electronAPI?.startGoogleAuth) {
+      (window as any).electronAPI.startGoogleAuth(authUrl);
+    } else if (typeof window !== 'undefined' && (window as any).electronAPI?.openExternal) {
+      (window as any).electronAPI.openExternal(authUrl);
+    } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      const popup = window.open(authUrl, 'GoogleDriveAuth', 'width=500,height=650');
+      if (!popup && window.location) {
+        window.location.href = authUrl;
+      }
+    }
+  };
+
+  const formatGoogleSignInError = (err: any, webClientId?: string): string => {
+    const rawMsg = String(err?.message || '');
+    const rawCode = String(err?.code ?? '');
+    if (rawCode === '10' || rawMsg.includes('DEVELOPER_ERROR')) {
+      const projectNum = (webClientId || DEFAULT_GOOGLE_WEB_CLIENT_ID).split('-')[0];
+      return `Google Sign-In configuration mismatch (DEVELOPER_ERROR).\n\nIn Google Cloud Console (project ${projectNum}), add an Android OAuth 2.0 Client ID for package "com.helperpdf.app" with both:\n• Your upload/EAS keystore SHA-1\n• Your Google Play App Signing SHA-1`;
+    }
+    return rawMsg || 'Could not connect Google Drive account.';
+  };
+
   const refreshDriveToken = async (drive: ConnectedDrive): Promise<string | null> => {
     if (drive.type !== 'oauth') return drive.accessToken || null;
 
@@ -2037,17 +2103,11 @@ export default function StandalonePdfReader({
 
     if (GoogleSignin && hasNativeModule && typeof GoogleSignin.configure === 'function') {
       try {
-        const storedKey = await AsyncStorage.getItem('google_web_client_id');
-        const webClientId = storedKey?.trim() ||
-          '1054174779678-bc0g7gokvo5j6u34c8thiole61s3guhq.apps.googleusercontent.com';
-        GoogleSignin.configure({
-          webClientId,
-          iosClientId: '1054174779678-ae04b7lbfpklipf0rvd9u7ua2avg24pu.apps.googleusercontent.com',
-          offlineAccess: false,
-          scopes: ['https://www.googleapis.com/auth/drive.readonly', 'profile', 'email'],
-        });
+        const webClientId = await resolveGoogleWebClientId();
+        configureNativeGoogleSignin(webClientId);
         if (typeof GoogleSignin.signInSilently !== 'function') throw new Error('signInSilently unavailable');
-        await GoogleSignin.signInSilently();
+        const silentRes = await GoogleSignin.signInSilently();
+        if (silentRes?.type === 'noSavedCredentialFound') throw new Error('No saved credential');
         if (typeof GoogleSignin.getTokens !== 'function') throw new Error('getTokens unavailable');
         const tokens = await GoogleSignin.getTokens();
         if (tokens?.accessToken) {
@@ -2068,9 +2128,7 @@ export default function StandalonePdfReader({
     // 2. Desktop Electron via refreshGoogleToken
     if (typeof window !== 'undefined' && (window as any).electronAPI?.refreshGoogleToken) {
       try {
-        const storedKey = await AsyncStorage.getItem('google_web_client_id');
-        const webClientId = storedKey?.trim() ||
-          '1054174779678-bc0g7gokvo5j6u34c8thiole61s3guhq.apps.googleusercontent.com';
+        const webClientId = await resolveGoogleWebClientId();
         const res = await (window as any).electronAPI.refreshGoogleToken({
           webClientId,
           userEmail: drive.userEmail,
@@ -2174,38 +2232,22 @@ export default function StandalonePdfReader({
   };
 
   const handleGoogleDriveSignIn = async () => {
+    let activeWebClientId = DEFAULT_GOOGLE_WEB_CLIENT_ID;
     try {
       setGoogleDriveLoading(true);
-      const storedKey = await AsyncStorage.getItem('google_web_client_id');
-      const webClientId = storedKey?.trim() ||
-        '1054174779678-bc0g7gokvo5j6u34c8thiole61s3guhq.apps.googleusercontent.com';
+      activeWebClientId = await resolveGoogleWebClientId();
 
-      // Web / Desktop / WebView Google OAuth
-      if (Platform.OS === 'web' || !GoogleSignin) {
-        const redirect_uri = encodeURIComponent('https://www.upschelper.com/login');
-        const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${webClientId}&redirect_uri=${redirect_uri}&response_type=token&scope=${encodeURIComponent('https://www.googleapis.com/auth/drive.readonly profile email')}&prompt=select_account`;
-        if (typeof window !== 'undefined' && (window as any).electronAPI?.startGoogleAuth) {
-          (window as any).electronAPI.startGoogleAuth(authUrl);
-        } else if (typeof window !== 'undefined' && (window as any).electronAPI) {
-          (window as any).electronAPI.openExternal(authUrl);
-        } else if (typeof window !== 'undefined') {
-          const popup = window.open(authUrl, 'GoogleDriveAuth', 'width=500,height=650');
-          if (!popup) {
-            window.location.href = authUrl;
-          }
-        }
+      // Web / Desktop Electron OAuth
+      const isElectron = typeof window !== 'undefined' && Boolean((window as any).electronAPI);
+      if (Platform.OS === 'web' || isElectron) {
+        openDesktopGoogleAuth(activeWebClientId);
         return;
       }
 
-      if (GoogleSignin) {
-        GoogleSignin.configure({
-          webClientId,
-          iosClientId: '1054174779678-ae04b7lbfpklipf0rvd9u7ua2avg24pu.apps.googleusercontent.com',
-          offlineAccess: false,
-          scopes: ['https://www.googleapis.com/auth/drive.readonly', 'profile', 'email'],
-        });
+      if (GoogleSignin && typeof GoogleSignin.configure === 'function') {
+        configureNativeGoogleSignin(activeWebClientId);
 
-        if (Platform.OS === 'android') {
+        if (Platform.OS === 'android' && typeof GoogleSignin.hasPlayServices === 'function') {
           await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true });
         }
 
@@ -2213,17 +2255,20 @@ export default function StandalonePdfReader({
         let userInfo: any = null;
         let accessToken = '';
         try {
-          userInfo = await GoogleSignin.signInSilently();
-          const tokens = await GoogleSignin.getTokens();
-          accessToken = tokens?.accessToken || '';
+          const silentRes = await GoogleSignin.signInSilently();
+          if (silentRes?.type === 'noSavedCredentialFound') {
+            throw new Error('No saved credential');
+          }
+          userInfo = silentRes;
+          accessToken = await acquireDriveAccessToken();
         } catch {
           // Silent failed — need interactive sign-in. Sign out first to clear any partial state.
           try { await GoogleSignin.signOut(); } catch { }
           userInfo = await GoogleSignin.signIn();
-          try {
-            const tokens = await GoogleSignin.getTokens();
-            accessToken = tokens?.accessToken || '';
-          } catch { }
+          if (userInfo?.type === 'cancelled') {
+            return;
+          }
+          accessToken = await acquireDriveAccessToken();
         }
 
         const userEmail = userInfo?.data?.user?.email || userInfo?.user?.email || userInfo?.data?.email || 'Google Drive';
@@ -2246,8 +2291,8 @@ export default function StandalonePdfReader({
         fetchDriveFolderContents(newDrive, 'root');
       } else {
         Alert.alert(
-          'Google Account Sign-In',
-          'Native Google Sign-In is not initialized in this environment. You can paste any Google Drive folder link or file link below to browse files.',
+          'Google Account Sign-In Unavailable',
+          'Native Google Sign-In requires a development or production build (EAS APK/AAB or npx expo run:android) and is not available inside Expo Go.\n\nYou can still paste any shared Google Drive folder or PDF link below to browse and read files.',
           [{ text: 'OK' }]
         );
       }
@@ -2258,45 +2303,29 @@ export default function StandalonePdfReader({
           return;
         }
       } catch { }
-      Alert.alert('Sign-In Failed', err?.message || 'Could not connect Google Drive account.');
+      Alert.alert('Sign-In Failed', formatGoogleSignInError(err, activeWebClientId));
     } finally {
       setGoogleDriveLoading(false);
     }
   };
 
   const handleGoogleDriveSignInForFolder = async (folderId: string, customName?: string) => {
+    let activeWebClientId = DEFAULT_GOOGLE_WEB_CLIENT_ID;
     try {
       setGoogleDriveLoading(true);
-      const storedKey = await AsyncStorage.getItem('google_web_client_id');
-      const webClientId = storedKey?.trim() ||
-        '1054174779678-bc0g7gokvo5j6u34c8thiole61s3guhq.apps.googleusercontent.com';
+      activeWebClientId = await resolveGoogleWebClientId();
 
-      // Web / Desktop / WebView Google OAuth
-      if (Platform.OS === 'web' || !GoogleSignin) {
-        const redirect_uri = encodeURIComponent('https://www.upschelper.com/login');
-        const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${webClientId}&redirect_uri=${redirect_uri}&response_type=token&scope=${encodeURIComponent('https://www.googleapis.com/auth/drive.readonly profile email')}&prompt=select_account`;
-        if (typeof window !== 'undefined' && (window as any).electronAPI?.startGoogleAuth) {
-          (window as any).electronAPI.startGoogleAuth(authUrl);
-        } else if (typeof window !== 'undefined' && (window as any).electronAPI) {
-          (window as any).electronAPI.openExternal(authUrl);
-        } else if (typeof window !== 'undefined') {
-          const popup = window.open(authUrl, 'GoogleDriveAuth', 'width=500,height=650');
-          if (!popup) {
-            window.location.href = authUrl;
-          }
-        }
+      // Web / Desktop Electron OAuth
+      const isElectron = typeof window !== 'undefined' && Boolean((window as any).electronAPI);
+      if (Platform.OS === 'web' || isElectron) {
+        openDesktopGoogleAuth(activeWebClientId);
         return;
       }
 
-      if (GoogleSignin) {
-        GoogleSignin.configure({
-          webClientId,
-          iosClientId: '1054174779678-ae04b7lbfpklipf0rvd9u7ua2avg24pu.apps.googleusercontent.com',
-          offlineAccess: false,
-          scopes: ['https://www.googleapis.com/auth/drive.readonly', 'profile', 'email'],
-        });
+      if (GoogleSignin && typeof GoogleSignin.configure === 'function') {
+        configureNativeGoogleSignin(activeWebClientId);
 
-        if (Platform.OS === 'android') {
+        if (Platform.OS === 'android' && typeof GoogleSignin.hasPlayServices === 'function') {
           await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true });
         }
         // Force account chooser by signing out and revoking access
@@ -2307,12 +2336,11 @@ export default function StandalonePdfReader({
           await GoogleSignin.revokeAccess();
         } catch { }
 
-        const userInfo = await GoogleSignin.signIn();
-        let accessToken = '';
-        try {
-          const tokens = await GoogleSignin.getTokens();
-          accessToken = tokens?.accessToken || '';
-        } catch { }
+        const userInfo: any = await GoogleSignin.signIn();
+        if (userInfo?.type === 'cancelled') {
+          return;
+        }
+        const accessToken = await acquireDriveAccessToken();
 
         const userEmail = userInfo?.data?.user?.email || userInfo?.user?.email || userInfo?.data?.email || 'Google Drive';
 
@@ -2362,7 +2390,7 @@ export default function StandalonePdfReader({
       } else {
         Alert.alert(
           'Google Sign-In Unavailable',
-          'Native Google Sign-In is not initialized in this environment.'
+          'Native Google Sign-In requires a development or production build (EAS APK/AAB or npx expo run:android) and is not available inside Expo Go.\n\nYou can still paste any shared Google Drive folder or PDF link below to browse and read files.'
         );
       }
     } catch (err: any) {
@@ -2372,7 +2400,7 @@ export default function StandalonePdfReader({
           return;
         }
       } catch { }
-      Alert.alert('Sign-In Failed', err?.message || 'Could not connect Google Drive account.');
+      Alert.alert('Sign-In Failed', formatGoogleSignInError(err, activeWebClientId));
     } finally {
       setGoogleDriveLoading(false);
     }
